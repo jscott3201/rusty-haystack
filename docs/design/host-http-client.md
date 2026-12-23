@@ -1,6 +1,6 @@
 # A host application's own HTTP client
 
-Status: draft for review, 2026-12-23. Read against `bda6630`. Nothing here is built yet.
+Status: reviewed by a downstream consumer on 2026-12-23. Read against `bda6630`. Nothing here is built yet.
 
 A host application may have to send all of its outbound traffic through one HTTP client:
 for its proxy and address rules, its choice of crypto library, or a licence policy that
@@ -56,18 +56,28 @@ impl ResponseBody {
 
 /// Why no complete response arrived. It carries no text, because text from below
 /// could hold a URL or a credential. A host logs its own details itself.
+/// `Display` is fixed text for each value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HttpError {
-    /// The host's own rules refused the request. Nothing was sent.
+    // Nothing was sent.
+    /// The host's own rules refused the request.
     Refused,
-    /// No connection was made. Nothing was sent.
+    /// No connection was made. A time limit on connecting belongs here too.
     Connect,
-    /// The host's own time limit ran out. The request may have arrived.
+    /// The server's certificate is not trusted.
+    Untrusted,
+    /// There was a connection, but no byte of the request left on it.
+    NotSent,
+
+    // The request may have arrived.
+    /// The host's own time limit ran out after the connection was made.
     Timeout,
+    /// The response is larger than the host allows.
+    TooLarge,
     /// The response body broke off.
     Body,
-    /// Anything else. The request may have arrived.
+    /// Anything else.
     Other,
 }
 ```
@@ -81,26 +91,34 @@ cost is one boxed future for each request.
 `HttpContract::Strict` means all five:
 
 1. **No redirect is followed.** A 3xx response is returned as it came.
-2. **Nothing is sent twice.** Once any byte of a request may have left, it is never sent again.
+2. **Nothing is sent twice.** Once any byte of a request may have left, it is never sent again. A
+   second try is allowed while no byte has left, for example when a kept connection turns out to
+   be closed.
 3. **The body is not decoded.** No decompression, and `Content-Encoding` stays in the headers.
 4. **The request goes out as given.** No credentials or cookies are added, and headers marked
    sensitive are not logged.
-5. **Dropping stops the work.** Dropping the future or the body stops the exchange, and no task
-   carries on with it.
+5. **Dropping stops the exchange.** After the future or the body is dropped, no further byte of the
+   request is sent, and nothing reads the response. A name lookup or a spare connection that has
+   already begun may still finish in the background.
 
-A client that cannot promise all five returns `Unspecified`. These calls then fail with a typed
-error, and send nothing:
+A client that cannot promise all five returns `Unspecified`, and gets reads only. These calls then
+fail with a typed error, and send nothing:
 
-* entity changes, history writes and their receipts, and state subscriptions
-* bounded and streamed history reads
-* typed Haystack 5 reads
-* the Xeto repository client
-* HTTP Basic sign-in, since a followed redirect could hand the password to another server
+* **Every operation that is not on a fixed list of reads.** The list is `about`, `ops`, `formats`,
+  `filetypes`, `libs`, `defs`, `specs`, `spec`, `read`, `nav`, `hisRead`, `exportLib` and `validate`,
+  with `close` beside them. So `pointWrite`, `invokeAction` and `hisWrite` are refused: sent twice, they
+  could command equipment twice. So is an operation that this crate does not know. The watch
+  calls are refused too, because a repeated `watchPoll` loses the changes that the first answer
+  carried.
+* The calls that need `entity_submission_safe` today: entity changes, scoped history reads and
+  writes with their receipts, state subscriptions, and typed Haystack 5 reads.
+* The Xeto repository client.
+* HTTP Basic sign-in, since a followed redirect could hand the password to another server.
 
-SCRAM sign-in and the ordinary operations work on either. The contract replaces the private
-`entity_submission_safe` flag: a client made from `ClientConfig` is `Strict`, and a
-`reqwest::Client` that a caller passes to `with_bearer` or `with_basic` is `Unspecified`. Both of those
-constructors keep working as they do today, so the refusal of Basic applies to `HttpClient` only.
+The contract replaces the private `entity_submission_safe` flag. A client made from `ClientConfig` is
+`Strict`. A `reqwest::Client` that a caller passes to `with_bearer` or `with_basic` is `Unspecified`, and
+for those two constructors only today's refusals apply, so that existing code keeps working. Their
+documentation will name the risk for `pointWrite`, `invokeAction` and `hisWrite`.
 
 The crate cannot prove a promise. It does check what it can see: a 3xx status and an unexpected
 `Content-Encoding` are refused where they are refused today.
@@ -120,7 +138,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> HttpClient for HostClient<C> {
             }
             let response = self.0.request(request.map(Full::new)).await.map_err(|error| {
                 if error.is_connect() { HttpError::Connect } else { HttpError::Other }
-            })?;
+            })?; // A connector that checks certificates can report `Untrusted` here.
             Ok(response.map(|body| {
                 let frames = BodyStream::new(body.map_err(|_| HttpError::Body));
                 // Keep the data frames, and leave out trailers.
@@ -131,26 +149,56 @@ impl<C: Connect + Clone + Send + Sync + 'static> HttpClient for HostClient<C> {
         })
     }
 
-    // The client was built with `retry_canceled_requests(false)`. hyper follows no
-    // redirects, and it decodes no bodies.
+    // hyper follows no redirects and decodes no bodies. hyper-util tries again only
+    // when a kept connection was closed before a byte of the request left.
     fn contract(&self) -> HttpContract {
         HttpContract::Strict
     }
 }
 ```
 
+## Whether a request may have arrived
+
+After a failed write, a caller has to know whether it may have reached the server. Today
+`ClientError` holds the answer only as text. It gets a variant and a method:
+
+```rust
+#[non_exhaustive]
+pub enum ClientError {
+    /// The HTTP exchange failed. This replaces `Transport` for HTTP.
+    #[error("HTTP request failed: {0}")]
+    Http(HttpError),
+    // ...
+}
+
+impl ClientError {
+    /// False only if this crate knows that no byte of the request was sent.
+    pub fn may_have_arrived(&self) -> bool;
+}
+```
+
+It is false for `Refused`, `Connect`, `Untrusted` and `NotSent`, and for `ClientError::Connection` and
+`TooManyRequests`, with which this crate refuses a request before sending it. It is true for everything
+else, this crate's own deadline included. Entity changes and scoped history writes keep their
+`Unknown` outcome, with the identity to ask about later.
+
+`HttpError` and this method do not need the trait. They come first, in 0.11.0, which changes the
+client's errors anyway. The built-in client reports `Other` where `reqwest` does not say more.
+
 ## Deadlines
 
 This crate owns them. It wraps the sending and the reading of the body in one deadline from
 `ClientConfig::timeout`, and drops the exchange when it passes. Sign-in, history, Haystack 5 reads
 and repository calls keep the deadlines and cancellation they have. A host may have shorter
-limits of its own, for example for connecting, and reports them as `HttpError::Timeout`.
+limits of its own. One that ends the connecting is `HttpError::Connect`, and a later one is
+`HttpError::Timeout`.
 
 A `reqwest::Client` that a caller supplies keeps its own time limit, and this crate adds none.
 That is today's behaviour.
 
 So the crate still needs a Tokio runtime with its timer when the default features are off. It uses
 the timer for deadlines, a task for each history stream, and the blocking pool for the SCRAM key.
+Every wait goes through that timer, so a host's tests can run on Tokio's paused clock.
 
 ## Facts only the host knows
 
@@ -240,13 +288,14 @@ whole grids. The documentation will point to `HttpClient` for HTTP.
 
 ## Order of the build
 
-1. Add the trait, private, and move sign-in and the operations onto it.
-2. Move history and the repository client.
-3. Add the features and the check of the dependency tree.
-4. Make the trait and the constructors public, after a host has built its own client on the branch.
+1. Add `HttpError`, `ClientError::Http` and `may_have_arrived`. This is part of 0.11.0.
+2. Add the trait, private, and move sign-in and the operations onto it.
+3. Move history and the repository client.
+4. Add the features and the check of the dependency tree.
+5. Make the trait and the constructors public.
 
-The existing client tests pass unchanged through steps 1 to 3. In step 4 the sign-in and security
-tests run on a second implementation as well.
+The existing client tests pass unchanged through steps 2 to 4. In step 5 the sign-in and security
+tests run on a second implementation as well, the `hyper` one above.
 
 ## Considered and left out
 
@@ -260,11 +309,15 @@ tests run on a second implementation as well.
   over HTTP.
 * **Certificate pinning in the built-in client.** A host with that need supplies its own.
 
-## Questions for the reviewer
+## Answers from the review
 
-1. Is the server's own certificate enough for the reports, or is the whole chain needed?
-2. Is there a call on the list of refusals that a host needs, but cannot make the five promises for?
-3. Does the host need WebSocket through its own client in the first version?
+A downstream consumer reviewed the first draft on 2026-12-23.
+
+* The server's own certificate is enough for the reports. The chain is not needed.
+* A client on `hyper` can make all five promises. The wording of the second and the fifth, the values
+  of `HttpError`, `may_have_arrived` and the refusal of plain writes come from this review.
+* WebSocket through a host's client is not needed. Watches are polled over HTTP, and have to work after
+  Basic sign-in as well as SCRAM.
 
 ## What was checked
 
@@ -272,4 +325,8 @@ A throwaway crate with this trait, the example and a `reqwest` implementation co
 against a local server, on `reqwest` 0.13.5, `hyper` 1.13.1 and `hyper-util` 0.1.22. On both
 implementations a 302 came back as it was, the body arrived in pieces, and dropping the body closed
 the connection. Building without the `reqwest` feature left none of the listed crates in the tree for any
-target. Reading the certificate from `reqwest` compiled, but did not run against a TLS server.
+target. Against a local TLS server, `reqwest` returned the server's own certificate.
+
+The rule of `hyper-util` for a second try was read in its source, not tested. A first attempt to tell an
+untrusted certificate from other connection errors through `reqwest` did not work, so the built-in
+client may have to report it as `Connect`. Both mean that nothing was sent.
