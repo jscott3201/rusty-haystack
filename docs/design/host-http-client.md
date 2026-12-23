@@ -1,6 +1,7 @@
 # A host application's own HTTP client
 
-Status: reviewed by a downstream consumer on 2026-12-23. Read against `bda6630`. Nothing here is built yet.
+Status: reviewed by a downstream consumer on 2026-12-23, and corrected the same day in what dropping a
+request means. Read against `bda6630`. Nothing here is built yet.
 
 A host application may have to send all of its outbound traffic through one HTTP client:
 for its proxy and address rules, its choice of crypto library, or a licence policy that
@@ -61,13 +62,15 @@ impl ResponseBody {
 #[non_exhaustive]
 pub enum HttpError {
     // Nothing was sent.
-    /// The host's own rules refused the request.
+    /// The host's own rules refused the request before it was sent. Never use this
+    /// for a response that is refused, such as a redirect.
     Refused,
     /// No connection was made. A time limit on connecting belongs here too.
     Connect,
     /// The server's certificate is not trusted.
     Untrusted,
-    /// There was a connection, but no byte of the request left on it.
+    /// There was a connection, but no byte of the request left on it. Use this only
+    /// with proof. That a request was cancelled is not proof.
     NotSent,
 
     // The request may have arrived.
@@ -97,9 +100,14 @@ cost is one boxed future for each request.
 3. **The body is not decoded.** No decompression, and `Content-Encoding` stays in the headers.
 4. **The request goes out as given.** No credentials or cookies are added, and headers marked
    sensitive are not logged.
-5. **Dropping stops the exchange.** After the future or the body is dropped, no further byte of the
-   request is sent, and nothing reads the response. A name lookup or a spare connection that has
-   already begun may still finish in the background.
+5. **Dropping ends the exchange.** After the future or the body is dropped, nothing reads the
+   response, and no other request uses that connection, or that stream over HTTP/2. A name lookup or
+   a spare connection that has already begun may still finish in the background.
+
+**Dropping does not take a request back.** Bytes that the client or the system already holds may
+still go out, and the server may act on them later. A client that can abort the connection should do
+so, which makes this rarer for a large body. A short request, such as a `pointWrite`, has usually left
+in full by then.
 
 A client that cannot promise all five returns `Unspecified`, and gets reads only. These calls then
 fail with a typed error, and send nothing:
@@ -150,7 +158,8 @@ impl<C: Connect + Clone + Send + Sync + 'static> HttpClient for HostClient<C> {
     }
 
     // hyper follows no redirects and decodes no bodies. hyper-util tries again only
-    // when a kept connection was closed before a byte of the request left.
+    // when a kept connection was closed before a byte of the request left. After a
+    // drop it may finish sending the request, and then closes the connection.
     fn contract(&self) -> HttpContract {
         HttpContract::Strict
     }
@@ -182,14 +191,24 @@ It is false for `Refused`, `Connect`, `Untrusted` and `NotSent`, and for `Client
 else, this crate's own deadline included. Entity changes and scoped history writes keep their
 `Unknown` outcome, with the identity to ask about later.
 
+**After a deadline or a drop, the request may also arrive later.** A caller that reads the point or
+asks for the receipt at once, and finds no change, does not know yet that the write failed. It should
+look a second time after a while. Nothing here limits how long a late request can take. The
+documentation of `may_have_arrived` says so.
+
+In `hyper`, only a request that is handed back unsent (`take_message`) is proof for `NotSent`. An
+error that says `canceled` comes with or without the request, and without it part of the request may
+have left over HTTP/2.
+
 `HttpError` and this method do not need the trait. They come first, in 0.11.0, which changes the
 client's errors anyway. The built-in client reports `Other` where `reqwest` does not say more.
 
 ## Deadlines
 
 This crate owns them. It wraps the sending and the reading of the body in one deadline from
-`ClientConfig::timeout`, and drops the exchange when it passes. Sign-in, history, Haystack 5 reads
-and repository calls keep the deadlines and cancellation they have. A host may have shorter
+`ClientConfig::timeout`, and drops the exchange when it passes. A request that was sent before that
+may still arrive. Sign-in, history, Haystack 5 reads and repository calls keep the deadlines and
+cancellation they have. A host may have shorter
 limits of its own. One that ends the connecting is `HttpError::Connect`, and a later one is
 `HttpError::Timeout`.
 
@@ -295,7 +314,9 @@ whole grids. The documentation will point to `HttpClient` for HTTP.
 5. Make the trait and the constructors public.
 
 The existing client tests pass unchanged through steps 2 to 4. In step 5 the sign-in and security
-tests run on a second implementation as well, the `hyper` one above.
+tests run on a second implementation as well, the `hyper` one above. One more test covers the drop on
+both: a large request is dropped while half of it is written, the server then reads everything, and no
+second request may come on that connection.
 
 ## Considered and left out
 
@@ -316,6 +337,8 @@ A downstream consumer reviewed the first draft on 2026-12-23.
 * The server's own certificate is enough for the reports. The chain is not needed.
 * A client on `hyper` can make all five promises. The wording of the second and the fifth, the values
   of `HttpError`, `may_have_arrived` and the refusal of plain writes come from this review.
+* The first wording of the fifth promise said that no further byte is sent after a drop. The same
+  consumer found that neither implementation here keeps that.
 * WebSocket through a host's client is not needed. Watches are polled over HTTP, and have to work after
   Basic sign-in as well as SCRAM.
 
@@ -326,6 +349,18 @@ against a local server, on `reqwest` 0.13.5, `hyper` 1.13.1 and `hyper-util` 0.1
 implementations a 302 came back as it was, the body arrived in pieces, and dropping the body closed
 the connection. Building without the `reqwest` feature left none of the listed crates in the tree for any
 target. Against a local TLS server, `reqwest` returned the server's own certificate.
+
+What a server receives after a drop was tested with the same versions, over HTTP/1.1. The server read
+nothing until 500 ms after the drop:
+
+| Request body | `hyper-util`, pooled | `reqwest` | Own `hyper` connection, aborted | The same, with linger 0 |
+| --- | --- | --- | --- | --- |
+| 20 MB | All | All | A part | A part, then a reset |
+| 300 KB | All | All | All | A part, then a reset |
+| 200 bytes | All | All | All | All, then a reset |
+
+In each case `hyper-util` and `reqwest` closed the connection after that and sent the next request on a
+new one. What `hyper` reports for a cancelled request over HTTP/2 was read in its source, not tested.
 
 The rule of `hyper-util` for a second try was read in its source, not tested. A first attempt to tell an
 untrusted certificate from other connection errors through `reqwest` did not work, so the built-in
