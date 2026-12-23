@@ -76,7 +76,8 @@ over text and trusts the parser to be as strict as chrono.
 A leap second can also stand in a store, in a typed value or in a sample. The last one was at the
 end of 2016, and the time zone database says since its version 2026f that there will be no more.
 Opening such a store gives an error that names the point and the sample. We do not move a
-stored sample to another instant without a word.
+stored sample to another instant without a word. **In a history reply the error names the row and its
+text**, so that a caller can read the range before it and the range after it.
 
 **Before 1970 jiff counts the other way.** Half a second before the epoch is second 0 and
 nanosecond -500,000,000 in jiff, and second -1 and nanosecond 500,000,000 in chrono. Our stores
@@ -96,31 +97,75 @@ pub fn resolve_local_offset(name: &str, local: civil::DateTime) -> Option<Ambigu
 skipped hour and `Fold` for a repeated one. A caller that refuses a skipped or repeated midnight
 today refuses the same two cases after.
 
-**The rules come from the copy that jiff bundles** (`TimeZoneDatabase::bundled()`), as they come
-from inside `chrono-tz` today. The data file is 207 KB. The system's own database is not
-used unless the application asks for it:
+**The rules come from the data crate `jiff-tzdb`**, which we depend on directly, as they come from
+inside `chrono-tz` today. We build each zone once with `TimeZone::tzif(name, bytes)` and keep it. The
+data file is 207 KB. The system's own database is not used unless the application asks for it:
 
-- Our checks compare offsets exactly. Two machines with different rules would refuse each other's
-  samples.
+- A history write and a calendar range compare offsets exactly. Two machines with different rules
+  would refuse each other's.
 - jiff looks in one database only. On the Linux system used for this note, the system's copy lacks
   57 of the 538 zones that Haystack names, such as `Canada/Pacific`. The Alpine image that we build has
   no copy, and Windows has none.
 
-The price is that rules get old with our release. That has already happened: `chrono-tz` stopped at
-version 2025b, and on 2026-12-23 it gives a wrong offset for 12 zones, Vancouver and Winnipeg among
-them. RH-125 repairs that in 0.10.2. For the time after:
+**We turn on no time zone feature of jiff.** Cargo merges features over a whole program. With
+`tzdb-bundle-always` in our crates, the application's own jiff would find zones in the bundled data
+too, also where its author left that out on purpose. With the data crate, jiff's own database stays
+as the application set it.
 
-- An application may choose another database once, before the first use:
-  `set_time_zone_database(TimeZoneDatabase) -> Result<(), AlreadySet>`. A name that is not in it
-  is looked up in the bundled one.
-- A scheduled check fails when a newer version of the bundled data is out. A new version of the
-  data alone is reason enough for a patch release. Cuba's last change reached the
-  database five days before it took effect.
+**An application may supply the rules itself:**
+
+```rust
+/// Asks `rules` for every zone from now on. The argument is an IANA name, such as
+/// `America/Vancouver`. Fails if rules were set before, or a zone was looked up before.
+pub fn set_time_zone_rules(
+    rules: impl Fn(&str) -> Option<TimeZone> + Send + Sync + 'static,
+) -> Result<(), AlreadySet>;
+
+/// The zone from the bundled data.
+pub fn bundled_time_zone(iana_name: &str) -> Option<TimeZone>;
+/// The version of the bundled data, such as `2026f`.
+pub fn bundled_time_zone_version() -> &'static str;
+```
+
+- It is a function and not a `TimeZoneDatabase`, because an application can fill one of those only
+  from the bundled data or from files, and needs a feature of jiff for either. One that has a
+  database passes `move |name| db.get(name).ok()`.
+- A `None` from it is final, and the zone is unknown. We do not look in the bundled data after it,
+  because one process would then mix the rules of two versions. An application that wants that calls
+  `bundled_time_zone` in its function.
+- We do not keep what it returns, so it can change its rules while it runs. It should answer from
+  memory.
+
+The price of bundled rules is that they get old with our release. That has already happened:
+`chrono-tz` stopped at version 2025b, and on 2026-12-23 it gives a wrong offset for 12 zones, Vancouver
+and Winnipeg among them. RH-125 repairs that in 0.10.2. For the time after, a scheduled check fails
+when a newer version of the data is out. A new version of the data alone is reason enough for a patch
+release. Cuba's last change reached the database five days before it took effect.
+
+## When the other side has other rules
+
+Building servers often run for years without an update. Their instants are right, and the offset
+written beside them follows old rules. Today a bounded history reply is refused as a whole when one
+offset differs from ours. The Parquet reader refuses a file in the same way, also one that we wrote
+before a rule changed.
+
+| Where | A written offset that differs from our rules |
+| --- | --- |
+| Any history that we read: an ordinary reply, a bounded reply, a file | **Accepted.** The instant and the written offset are kept. |
+| A bound of a read, given as a date and time | **Accepted.** The instant counts. |
+| A calendar range, such as `yesterday`, in a bounded reply | Refused, as today. The range itself starts at another instant. |
+| A history write | Refused, as today. The sender may have worked out the instant from its local clock, and then the instant is wrong as well. |
+
+`HDateTime::offset_agrees() -> Option<bool>` tells a caller whether the written offset matches the
+rules, and gives `None` for an unknown zone. RH-126 brings the read part in
+0.10.2, before RH-125. Otherwise a client with the new rules would refuse the histories of a 0.10.1
+server in the 12 zones.
 
 ## Features and what stays
 
-- `haystack-core` depends on `jiff` with `default-features = false` and `std`.
-- The feature `time-zones` replaces `chrono-tz`. It adds `tzdb-bundle-always`, and is off by default
+- `haystack-core` depends on `jiff` with `default-features = false` and `std`, and on nothing more
+  of it.
+- The feature `time-zones` replaces `chrono-tz`. It adds the crate `jiff-tzdb`, and is off by default
   in `haystack-core`, as `chrono-tz` is. The client, the application and the analytics crate turn
   it on, as they do today.
 - **Arrow.** Our columns are built from whole numbers, so no chrono value crosses into Arrow.
@@ -156,7 +201,9 @@ public API. In Python only the refused values above change: they raise
 1. RH-43 fixes today's text and bytes with tests. The three newly refused cases go in a list of
    their own, and only those tests change later.
 2. RH-61 moves the other crates onto helpers in core.
-3. RH-90 switches the types, and RH-81 removes chrono and adds the check for new rules.
+3. RH-90 switches the types.
+4. RH-127 lets an application supply the rules, and RH-81 removes chrono and adds the check for new
+   rules.
 
 ## How it was checked
 
@@ -166,3 +213,7 @@ Apart from the changes of 2026, the two differ in corrections to the past for Ti
 its aliases, Dublin and Tehran, in one hour at each clock change for Chisinau and Tiraspol since
 2025, and in 175 zones after 2099, where the data of `chrono-tz` ends and jiff goes on with the
 rule.
+
+A second one, with only the feature `std` of jiff 1.1.1, built all 538 zones from `jiff-tzdb` 1.0.0 in
+about 3 microseconds each, while jiff's own database stayed empty. That the Parquet reader refuses
+another offset was read in the code, not run: it uses the same `HistoryReadValidator` as the client.
