@@ -57,8 +57,8 @@ the version that we use.
 
 ## What is refused
 
-jiff covers less than chrono in a few places. Every case below ends in an error that names the
-value and the reason, and never in a changed value.
+jiff covers less than chrono in some places and more in others. Where our answer below is a
+refusal, the error names the value and the reason.
 
 | Input | chrono today | jiff | Our answer |
 | --- | --- | --- | --- |
